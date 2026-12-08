@@ -7,6 +7,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Mixer realtime path: lock-free steady-state pull, preallocated jitter slots, and
+  callback heartbeat even when a lock miss would previously drop a full CoreAudio
+  period (~10.7 ms silence).
+- Long-run clock drift: smooth playout compensation with hysteresis, no forced
+  re-prime when raising buffer target, and less aggressive receive-buffer shrink.
+- Playback supervisor: reopen only while truly playing, with backoff and
+  non-blocking stop; cpal output prefers a supported 48 kHz config and resamples
+  when the device rate differs.
+- Windows loopback: faster default-device recovery, frame-aligned capture ring,
+  fewer hot-path allocations, and non-blocking handling of sender UDP recv errors.
+- Steady-state probe traffic no longer forces an 8 Mbps burst every 30 seconds
+  when already on PCM with a healthy link.
+
+### Added
+
+- `tests/longrun_perf.rs` for clock-drift simulation and mixer contention stress.
+- Minimal `AGENTS.md` / Cursor baseline ignores for local development.
+
 ## [0.4.0] - 2026-10-24
 
 ### Added

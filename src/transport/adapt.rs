@@ -252,18 +252,30 @@ impl ReceiverAdapt {
     }
 
     pub fn observe(&mut self, jitter_us: u32, underrun_delta: u32) -> u32 {
+        // Cover ~2x RFC3550 mean-deviation jitter above the 20 ms callback-safe floor
+        // and never shrink below that floor (prevents 25 <-> 30 ms oscillation under steady jitter).
+        let jitter_floor = MIN_BUFFER_MS
+            .saturating_add((jitter_us.saturating_mul(2).saturating_add(999)) / 1000)
+            .min(MAX_BUFFER_MS);
         if underrun_delta > 0 {
-            self.target_ms = self.target_ms.saturating_add(15).min(MAX_BUFFER_MS);
+            self.target_ms = self
+                .target_ms
+                .saturating_add(15)
+                .max(jitter_floor)
+                .min(MAX_BUFFER_MS);
             self.stable = 0;
-        } else if jitter_us / 1000 + MIN_BUFFER_MS > self.target_ms {
-            self.target_ms = self.target_ms.saturating_add(5).min(MAX_BUFFER_MS);
+        } else if jitter_floor > self.target_ms {
+            self.target_ms = self.target_ms.saturating_add(5).min(jitter_floor);
             self.stable = 0;
-        } else {
+        } else if self.target_ms > jitter_floor {
             self.stable = self.stable.saturating_add(1);
-            if self.stable >= 3 && self.target_ms > MIN_BUFFER_MS {
-                self.target_ms = self.target_ms.saturating_sub(5).max(MIN_BUFFER_MS);
+            // Require ~5 s of clean feedback (10 x 500 ms) before stepping down.
+            if self.stable >= 10 {
+                self.target_ms = self.target_ms.saturating_sub(5).max(jitter_floor);
                 self.stable = 0;
             }
+        } else {
+            self.stable = 0;
         }
         self.target_ms
     }

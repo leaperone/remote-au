@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -8,7 +8,9 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 
-use super::pcm::{fill_device_f32_from_session_i16, fill_device_i16_from_session_i16};
+use super::pcm::{
+    fill_device_f32_from_session_i16, fill_device_i16_from_session_i16, PlaybackResampler,
+};
 use super::AudioFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,22 +59,39 @@ pub enum PlaybackBackend {
     Null,
 }
 
-static CALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NONZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SILENT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static MAX_SILENT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static STATE: Mutex<&str> = Mutex::new("closed");
+static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static NONZERO: AtomicU64 = AtomicU64::new(0);
+static SILENT_RUN: AtomicU64 = AtomicU64::new(0);
+static MAX_SILENT_RUN: AtomicU64 = AtomicU64::new(0);
+static REOPENS: AtomicU64 = AtomicU64::new(0);
+static STALLS: AtomicU64 = AtomicU64::new(0);
+static STATE: Mutex<&'static str> = Mutex::new("closed");
 static DEVICE: Mutex<String> = Mutex::new(String::new());
+
+pub fn playback_state() -> &'static str {
+    *STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn note_playback_stall() {
+    STALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn note_playback_reopen() {
+    REOPENS.fetch_add(1, Ordering::Relaxed);
+}
 
 pub fn playback_status() -> serde_json::Value {
     serde_json::json!({
-        "state": *STATE.lock().unwrap(), "device": DEVICE.lock().unwrap().clone(),
+        "state": playback_state(),
+        "device": DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         "callbacks": CALLBACKS.load(Ordering::Relaxed),
         "frames": FRAMES.load(Ordering::Relaxed),
         "nonzero_samples": NONZERO.load(Ordering::Relaxed),
         "silent_run_frames": SILENT_RUN.load(Ordering::Relaxed),
         "max_silent_run_frames": MAX_SILENT_RUN.load(Ordering::Relaxed),
+        "reopens": REOPENS.load(Ordering::Relaxed),
+        "stalls": STALLS.load(Ordering::Relaxed),
     })
 }
 
@@ -127,7 +146,7 @@ pub fn open_playback(
         .name("audio-playback".into())
         .spawn(move || {
             if matches!(backend, PlaybackBackend::Null) {
-                *STATE.lock().unwrap() = "null";
+                *STATE.lock().unwrap_or_else(|e| e.into_inner()) = "null";
                 let mut buffer = vec![0; format.expected_payload_bytes()];
                 let period = Duration::from_secs_f64(
                     format.frame_samples as f64 / format.sample_rate as f64,
@@ -144,14 +163,21 @@ pub fn open_playback(
                 }
             } else {
                 let mut last_warning = std::time::Instant::now() - Duration::from_secs(31);
+                let mut opened_once = false;
                 while !stopping.load(Ordering::Relaxed) {
-                    *STATE.lock().unwrap() = "waiting_for_output";
+                    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = "waiting_for_output";
                     let failed = Arc::new(AtomicBool::new(false));
                     match open_cpal_playback(format, device_index, pull.clone(), failed.clone()) {
                         Ok(stream) => {
-                            *STATE.lock().unwrap() = "playing";
-                            let opened_name = DEVICE.lock().unwrap().clone();
+                            if opened_once {
+                                REOPENS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            opened_once = true;
+                            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = "playing";
+                            let opened_name =
+                                DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             let mut last_check = std::time::Instant::now();
+                            let mut missing_default_checks = 0u8;
                             while !stopping.load(Ordering::Relaxed)
                                 && !failed.load(Ordering::Relaxed)
                             {
@@ -159,14 +185,33 @@ pub fn open_playback(
                                 if device_index.is_none()
                                     && last_check.elapsed() > Duration::from_secs(2)
                                 {
-                                    let name = cpal::default_host()
+                                    last_check = std::time::Instant::now();
+                                    match cpal::default_host()
                                         .default_output_device()
                                         .and_then(|d| d.name().ok())
-                                        .unwrap_or_default();
-                                    if name != opened_name {
-                                        break;
+                                    {
+                                        Some(name) if name != opened_name => {
+                                            tracing::info!(
+                                                from = %opened_name,
+                                                to = %name,
+                                                "default output device changed; reopening playback"
+                                            );
+                                            break;
+                                        }
+                                        Some(_) => {
+                                            missing_default_checks = 0;
+                                        }
+                                        None => {
+                                            missing_default_checks =
+                                                missing_default_checks.saturating_add(1);
+                                            if missing_default_checks >= 2 {
+                                                tracing::warn!(
+                                                    "default output device disappeared; reopening playback"
+                                                );
+                                                break;
+                                            }
+                                        }
                                     }
-                                    last_check = std::time::Instant::now();
                                 }
                             }
                             drop(stream);
@@ -189,13 +234,60 @@ pub fn open_playback(
                     }
                 }
             }
-            *STATE.lock().unwrap() = "stopped";
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = "stopped";
         })
         .map_err(|e| e.to_string())?;
     Ok(PlaybackHandle {
         stop,
         join: Some(join),
     })
+}
+
+fn negotiate_output_config(
+    device: &cpal::Device,
+    format: AudioFormat,
+) -> Result<(cpal::SampleFormat, cpal::StreamConfig), String> {
+    let default_cfg = device.default_output_config().map_err(|e| e.to_string())?;
+    let preferred_fmt = default_cfg.sample_format();
+    let desired_rate = cpal::SampleRate(format.sample_rate);
+    let desired_ch = format.channels as u16;
+
+    if let Ok(ranges) = device.supported_output_configs() {
+        let mut best_exact: Option<(cpal::SampleFormat, cpal::StreamConfig)> = None;
+        let mut best_rate_any_ch: Option<(cpal::SampleFormat, cpal::StreamConfig)> = None;
+        for range in ranges {
+            let fmt = range.sample_format();
+            if !matches!(fmt, cpal::SampleFormat::F32 | cpal::SampleFormat::I16) {
+                continue;
+            }
+            if range.min_sample_rate() <= desired_rate && range.max_sample_rate() >= desired_rate {
+                let cfg: cpal::StreamConfig = range.with_sample_rate(desired_rate).into();
+                if cfg.channels == desired_ch {
+                    if fmt == preferred_fmt || best_exact.is_none() {
+                        best_exact = Some((fmt, cfg));
+                    }
+                } else if fmt == preferred_fmt || best_rate_any_ch.is_none() {
+                    best_rate_any_ch = Some((fmt, cfg));
+                }
+            }
+        }
+        if let Some(exact) = best_exact {
+            return Ok(exact);
+        }
+        if let Some(any_ch) = best_rate_any_ch {
+            return Ok(any_ch);
+        }
+    }
+
+    // Fallback: use the device's native default rate & channel layout (callback will resample).
+    let fmt = default_cfg.sample_format();
+    if !matches!(fmt, cpal::SampleFormat::F32 | cpal::SampleFormat::I16) {
+        return Err(format!(
+            "unsupported playback sample format {:?}; need I16 or F32",
+            fmt
+        ));
+    }
+    Ok((fmt, default_cfg.into()))
 }
 
 fn open_cpal_playback(
@@ -216,66 +308,108 @@ fn open_cpal_playback(
             .ok_or_else(|| "no default output device".to_string())?,
     };
 
-    *DEVICE.lock().unwrap() = device.name().unwrap_or_default();
-    let supported = device.default_output_config().map_err(|e| e.to_string())?;
-    let sample_format = supported.sample_format();
-    let mut stream_config: cpal::StreamConfig = supported.into();
-    stream_config.channels = format.channels as u16;
-    stream_config.sample_rate = cpal::SampleRate(format.sample_rate);
-
+    let dev_name = device.name().unwrap_or_default();
+    *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = dev_name.clone();
+    let (sample_format, stream_config) = negotiate_output_config(&device, format)?;
     let device_channels = stream_config.channels as usize;
+    let device_rate = stream_config.sample_rate.0;
     let session_channels = format.channels as usize;
     let session_bpf = format.bytes_per_frame();
     let pull_cb = pull;
+
+    tracing::info!(
+        device = %dev_name,
+        rate = device_rate,
+        channels = device_channels,
+        sample_format = ?sample_format,
+        "opened playback stream"
+    );
 
     let err_fn = move |e| {
         tracing::warn!("playback stream lost: {}", e);
         failed.store(true, Ordering::Relaxed);
     };
 
+    let needs_resample = device_rate != format.sample_rate;
     let stream = match sample_format {
-        cpal::SampleFormat::I16 => device
-            .build_output_stream(
-                &stream_config,
-                move |data: &mut [i16], _| {
-                    for chunk in data.chunks_mut(device_channels * 2048) {
-                        let frames = chunk.len() / device_channels;
-                        let mut raw = [0u8; 8192];
-                        let raw = &mut raw[..frames * session_bpf];
-                        counted_pull(&pull_cb, raw, frames);
-                        fill_device_i16_from_session_i16(
-                            chunk,
-                            raw,
-                            device_channels,
-                            session_channels,
-                        );
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| e.to_string())?,
-        cpal::SampleFormat::F32 => device
-            .build_output_stream(
-                &stream_config,
-                move |data: &mut [f32], _| {
-                    for chunk in data.chunks_mut(device_channels * 2048) {
-                        let frames = chunk.len() / device_channels;
-                        let mut raw = [0u8; 8192];
-                        let raw = &mut raw[..frames * session_bpf];
-                        counted_pull(&pull_cb, raw, frames);
-                        fill_device_f32_from_session_i16(
-                            chunk,
-                            raw,
-                            device_channels,
-                            session_channels,
-                        );
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .map_err(|e| e.to_string())?,
+        cpal::SampleFormat::I16 => {
+            if needs_resample {
+                let mut resampler = PlaybackResampler::new(format.sample_rate, device_rate);
+                device
+                    .build_output_stream(
+                        &stream_config,
+                        move |data: &mut [i16], _| {
+                            resampler.fill_i16(data, device_channels, &mut |raw, frames| {
+                                counted_pull(&pull_cb, raw, frames);
+                            });
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                device
+                    .build_output_stream(
+                        &stream_config,
+                        move |data: &mut [i16], _| {
+                            for chunk in data.chunks_mut(device_channels * 2048) {
+                                let frames = chunk.len() / device_channels;
+                                let mut raw = [0u8; 8192];
+                                let raw = &mut raw[..frames * session_bpf];
+                                counted_pull(&pull_cb, raw, frames);
+                                fill_device_i16_from_session_i16(
+                                    chunk,
+                                    raw,
+                                    device_channels,
+                                    session_channels,
+                                );
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?
+            }
+        }
+        cpal::SampleFormat::F32 => {
+            if needs_resample {
+                let mut resampler = PlaybackResampler::new(format.sample_rate, device_rate);
+                device
+                    .build_output_stream(
+                        &stream_config,
+                        move |data: &mut [f32], _| {
+                            resampler.fill_f32(data, device_channels, &mut |raw, frames| {
+                                counted_pull(&pull_cb, raw, frames);
+                            });
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                device
+                    .build_output_stream(
+                        &stream_config,
+                        move |data: &mut [f32], _| {
+                            for chunk in data.chunks_mut(device_channels * 2048) {
+                                let frames = chunk.len() / device_channels;
+                                let mut raw = [0u8; 8192];
+                                let raw = &mut raw[..frames * session_bpf];
+                                counted_pull(&pull_cb, raw, frames);
+                                fill_device_f32_from_session_i16(
+                                    chunk,
+                                    raw,
+                                    device_channels,
+                                    session_channels,
+                                );
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?
+            }
+        }
         other => {
             return Err(format!(
                 "unsupported playback sample format {:?}; need I16 or F32",
