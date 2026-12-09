@@ -8,8 +8,8 @@ use remote_au::protocol::{
     MAX_PCM_CHUNK,
 };
 use remote_au::transport::{
-    advance_pace, highest_sustainable_step, next_pace, plan_probe, AdaptState, PathSample, Profile,
-    ReceiverAdapt, ReceiverEngine, SenderEngine, MAX_PROBE_BYTES,
+    advance_pace, highest_sustainable_step, next_pace, plan_probe, AdaptState, PathSample,
+    PlaybackHealth, Profile, ReceiverAdapt, ReceiverEngine, SenderEngine, MAX_PROBE_BYTES,
 };
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,7 @@ fn jitter_reorders_without_underflow() {
 #[test]
 fn adaptation_degrades_and_recovers_inside_buffer_bounds() {
     let mut state = AdaptState::start();
+    assert_eq!(state.target_buffer_ms, 50);
     state.observe(PathSample {
         loss: 0.2,
         rtt_us: 2_000,
@@ -174,7 +175,7 @@ fn adaptation_degrades_and_recovers_inside_buffer_bounds() {
         jitter_us: 10_000_000,
         underruns: 8,
     });
-    assert!((15..=150).contains(&wide.target_buffer_ms));
+    assert!((50..=150).contains(&wide.target_buffer_ms));
 
     let mut recover = AdaptState::start();
     recover.apply_floor(None, false);
@@ -210,16 +211,86 @@ fn adaptation_degrades_and_recovers_inside_buffer_bounds() {
     );
 
     let mut playout = ReceiverAdapt::new();
-    assert!(playout.observe(0, 4) >= 30);
+    assert_eq!(playout.observe(0, 4), 65);
     let mut calm = ReceiverAdapt::new();
-    let mut target = 20;
+    let mut target = 50;
     for _ in 0..3 {
         target = calm.observe(0, 0);
     }
     assert_eq!(
-        target, 20,
-        "stable links retain the 20 ms callback-safe minimum"
+        target, 50,
+        "stable links retain the 50 ms callback-safe minimum"
     );
+
+    let mut dynamic = ReceiverAdapt::new();
+    let low_queue = PlaybackHealth {
+        active: true,
+        jitter_us: 0,
+        underrun_delta: 0,
+        starvation_delta: 0,
+        queued_ms: 10,
+        arrival_gap_ms: 0,
+    };
+    assert_eq!(dynamic.observe_health(low_queue, 400), 50);
+    assert_eq!(
+        dynamic.observe_health(low_queue, 400),
+        50,
+        "low queue alone must not ratchet the target when playback is healthy"
+    );
+
+    let mut concealed = ReceiverAdapt::new();
+    let isolated_underrun = PlaybackHealth {
+        queued_ms: 100,
+        underrun_delta: 1,
+        ..low_queue
+    };
+    assert_eq!(concealed.observe_health(isolated_underrun, 400), 55);
+
+    let stalled = PlaybackHealth {
+        queued_ms: 10,
+        arrival_gap_ms: 25,
+        ..low_queue
+    };
+    assert_eq!(dynamic.observe_health(stalled, 400), 60);
+
+    let starvation = PlaybackHealth {
+        queued_ms: 0,
+        arrival_gap_ms: 0,
+        starvation_delta: 1,
+        ..low_queue
+    };
+    while dynamic.target_ms < 150 {
+        dynamic.observe_health(starvation, 400);
+    }
+    assert_eq!(
+        dynamic.target_ms, 150,
+        "playout target must have a hard cap"
+    );
+
+    let healthy = PlaybackHealth {
+        active: true,
+        jitter_us: 0,
+        underrun_delta: 0,
+        starvation_delta: 0,
+        queued_ms: 150,
+        arrival_gap_ms: 0,
+    };
+    for _ in 0..20 {
+        dynamic.observe_health(healthy, 1_000);
+    }
+    assert!(
+        (50..150).contains(&dynamic.target_ms),
+        "healthy playback should recover from the cap"
+    );
+
+    let inactive = PlaybackHealth {
+        active: false,
+        jitter_us: 0,
+        queued_ms: 0,
+        ..healthy
+    };
+    let before = dynamic.target_ms;
+    assert_eq!(dynamic.observe_health(inactive, 10_000), before);
 }
 
 #[tokio::test]
@@ -260,6 +331,9 @@ async fn udp_roundtrip_feedback_and_daemon_rejection() {
     assert!(out.iter().any(|byte| *byte != 0));
     let feedback = receiver.feedback_due(Instant::now(), &mixer);
     assert_eq!(feedback.len(), 1);
+    let stream = mixer.stats().into_iter().next().unwrap();
+    assert_eq!(stream.buffer_ms, receiver.reports()[0].buffer_ms);
+    assert!((50..=150).contains(&stream.buffer_ms));
     assert!(sender.handle_feedback(&feedback[0].1, 80_000));
     assert!(!sender.handle_feedback(&feedback[0].1, 80_000));
 

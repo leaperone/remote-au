@@ -9,8 +9,12 @@ pub const PROBE_STEPS_BPS: [u64; 5] = [500_000, 1_000_000, 2_000_000, 4_000_000,
 pub const PROBE_PAYLOAD_BYTES: usize = 800;
 /// Full on-wire datagram size for one probe (header + AEAD + probe body).
 pub const PROBE_WIRE_BYTES: usize = 46 + 16 + 13 + PROBE_PAYLOAD_BYTES;
-pub const MIN_BUFFER_MS: u32 = 20;
+pub const MIN_BUFFER_MS: u32 = 50;
 pub const MAX_BUFFER_MS: u32 = 150;
+
+const LOW_QUEUE_FLOOR_MS: u32 = 15;
+const ACTIVE_ARRIVAL_GAP_MS: u32 = 20;
+const RECOVERY_HOLD_MS: u32 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -34,7 +38,7 @@ impl Profile {
 
     pub fn default_buffer_ms(self) -> u32 {
         match self {
-            Self::Pcm => 20,
+            Self::Pcm => 50,
             Self::Adpcm48 => 40,
             Self::Adpcm24 => 80,
         }
@@ -147,6 +151,16 @@ pub struct PathSample {
     pub underruns: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackHealth {
+    pub active: bool,
+    pub jitter_us: u32,
+    pub underrun_delta: u32,
+    pub starvation_delta: u32,
+    pub queued_ms: u32,
+    pub arrival_gap_ms: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdaptState {
     pub profile: Profile,
@@ -240,45 +254,88 @@ pub fn step_up(profile: Profile) -> Profile {
 #[derive(Debug, Clone, Copy)]
 pub struct ReceiverAdapt {
     pub target_ms: u32,
-    stable: u8,
+    healthy_ms: u32,
 }
 
 impl ReceiverAdapt {
     pub fn new() -> Self {
         Self {
-            target_ms: 20,
-            stable: 0,
+            target_ms: MIN_BUFFER_MS,
+            healthy_ms: 0,
         }
     }
 
+    /// Compatibility wrapper for callers that only have jitter and a starvation count.
     pub fn observe(&mut self, jitter_us: u32, underrun_delta: u32) -> u32 {
-        // Cover ~2x RFC3550 mean-deviation jitter above the 20 ms callback-safe floor
-        // and never shrink below that floor (prevents 25 <-> 30 ms oscillation under steady jitter).
-        let jitter_floor = MIN_BUFFER_MS
-            .saturating_add((jitter_us.saturating_mul(2).saturating_add(999)) / 1000)
-            .min(MAX_BUFFER_MS);
-        if underrun_delta > 0 {
+        self.observe_health(
+            PlaybackHealth {
+                active: true,
+                jitter_us,
+                underrun_delta,
+                starvation_delta: underrun_delta,
+                queued_ms: self.target_ms,
+                arrival_gap_ms: 0,
+            },
+            400,
+        )
+    }
+
+    pub fn observe_health(&mut self, sample: PlaybackHealth, elapsed_ms: u32) -> u32 {
+        let jitter_floor = jitter_floor_ms(sample.jitter_us);
+        if !sample.active {
+            self.healthy_ms = 0;
             self.target_ms = self
                 .target_ms
-                .saturating_add(15)
                 .max(jitter_floor)
-                .min(MAX_BUFFER_MS);
-            self.stable = 0;
-        } else if jitter_floor > self.target_ms {
-            self.target_ms = self.target_ms.saturating_add(5).min(jitter_floor);
-            self.stable = 0;
-        } else if self.target_ms > jitter_floor {
-            self.stable = self.stable.saturating_add(1);
-            // Require ~5 s of clean feedback (10 x 500 ms) before stepping down.
-            if self.stable >= 10 {
+                .clamp(MIN_BUFFER_MS, MAX_BUFFER_MS);
+            return self.target_ms;
+        }
+
+        let low_queue = sample.queued_ms <= LOW_QUEUE_FLOOR_MS;
+        let stalled = sample.arrival_gap_ms >= ACTIVE_ARRIVAL_GAP_MS;
+        let starvation = sample.starvation_delta > 0;
+        let concealment = sample.underrun_delta > 0;
+
+        if starvation {
+            self.target_ms = self.target_ms.saturating_add(15);
+        } else if stalled {
+            self.target_ms = self
+                .target_ms
+                .saturating_add(if low_queue { 10 } else { 5 });
+        } else if concealment {
+            self.target_ms = self
+                .target_ms
+                .saturating_add(if low_queue { 10 } else { 5 });
+        }
+
+        self.target_ms = self
+            .target_ms
+            .max(jitter_floor)
+            .clamp(MIN_BUFFER_MS, MAX_BUFFER_MS);
+
+        let healthy_queue = sample.queued_ms >= LOW_QUEUE_FLOOR_MS;
+        let healthy = !starvation
+            && !concealment
+            && !stalled
+            && healthy_queue
+            && sample.arrival_gap_ms < ACTIVE_ARRIVAL_GAP_MS;
+        if healthy {
+            self.healthy_ms = self.healthy_ms.saturating_add(elapsed_ms);
+            if self.healthy_ms >= RECOVERY_HOLD_MS {
                 self.target_ms = self.target_ms.saturating_sub(5).max(jitter_floor);
-                self.stable = 0;
+                self.healthy_ms = 0;
             }
         } else {
-            self.stable = 0;
+            self.healthy_ms = 0;
         }
-        self.target_ms
+
+        self.target_ms.clamp(MIN_BUFFER_MS, MAX_BUFFER_MS)
     }
+}
+
+fn jitter_floor_ms(jitter_us: u32) -> u32 {
+    let jitter_ms = jitter_us.saturating_add(999) / 1_000;
+    MIN_BUFFER_MS.saturating_add(jitter_ms).saturating_add(4) / 5 * 5
 }
 
 pub fn next_pace(scheduled_us: u64, now_us: u64) -> u64 {

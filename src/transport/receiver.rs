@@ -8,7 +8,7 @@ use crate::protocol::{
     decode_audio, decode_canonical, decode_hello, decode_probe, encode_feedback, FeedbackBody,
     KIND_AUDIO, KIND_HELLO, KIND_PROBE, MAX_STREAMS,
 };
-use crate::transport::adapt::{ReceiverAdapt, MAX_BUFFER_MS, MIN_BUFFER_MS};
+use crate::transport::adapt::{PlaybackHealth, ReceiverAdapt, MAX_BUFFER_MS, MIN_BUFFER_MS};
 use crate::transport::packet::{open_packet, seal_packet};
 
 pub const MAX_SESSION_HISTORY: usize = 4096;
@@ -30,6 +30,7 @@ struct Peer {
     last_transit: Option<i64>,
     latest_send_ts: u64,
     latest_arrival: Instant,
+    latest_audio_arrival: Instant,
     suggested_ms: u16,
     buffer_ms: u32,
     probe_gen: u32,
@@ -38,6 +39,7 @@ struct Peer {
     probe_recv_last_us: [u64; 5],
     last_feedback: Option<Instant>,
     starvations_mark: u64,
+    underruns_mark: u64,
     adapt: ReceiverAdapt,
 }
 
@@ -164,6 +166,7 @@ impl ReceiverEngine {
                             // Fresh Mixer jitter buffer starts at 0 starvations; reset playout
                             // tracking while keeping `replay` and `send_counter` tombstones intact.
                             peer.starvations_mark = 0;
+                            peer.underruns_mark = 0;
                             peer.last_transit = None;
                             peer.jitter = 0.0;
                             peer.adapt = ReceiverAdapt::new();
@@ -211,12 +214,45 @@ impl ReceiverEngine {
             let Some(peer) = self.peers.get_mut(&session) else {
                 continue;
             };
-            let starvations = mixer.stream_starvations(&peer.id);
-            let delta = starvations.saturating_sub(peer.starvations_mark);
+            let stream = mixer.stats().into_iter().find(|s| s.id == peer.id);
+            let starvations = stream.as_ref().map(|s| s.starvations).unwrap_or(0);
+            let underruns = stream.as_ref().map(|s| s.underruns).unwrap_or(0);
+            let queued_ms = stream
+                .as_ref()
+                .map(|s| s.queued_ms.max(0.0).min(u32::MAX as f64) as u32)
+                .unwrap_or(0);
+            let starvation_delta = starvations.saturating_sub(peer.starvations_mark);
             peer.starvations_mark = starvations;
-            let local = peer
-                .adapt
-                .observe(peer.jitter as u32, delta.min(u32::MAX as u64) as u32);
+            let underrun_delta = underruns.saturating_sub(peer.underruns_mark);
+            peer.underruns_mark = underruns;
+            let elapsed_ms = peer
+                .last_feedback
+                .map(|at| {
+                    now.saturating_duration_since(at)
+                        .as_millis()
+                        .min(u128::from(u32::MAX)) as u32
+                })
+                .unwrap_or(0);
+            let active = peer.received > 0;
+            let arrival_gap_ms = if active {
+                peer.latest_audio_arrival
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32
+            } else {
+                0
+            };
+            let local = peer.adapt.observe_health(
+                PlaybackHealth {
+                    active,
+                    jitter_us: peer.jitter.min(u32::MAX as f64) as u32,
+                    underrun_delta: underrun_delta.min(u32::MAX as u64) as u32,
+                    starvation_delta: starvation_delta.min(u32::MAX as u64) as u32,
+                    queued_ms,
+                    arrival_gap_ms,
+                },
+                elapsed_ms,
+            );
             peer.buffer_ms = local
                 .max(u32::from(peer.suggested_ms))
                 .clamp(MIN_BUFFER_MS, MAX_BUFFER_MS);
@@ -311,6 +347,7 @@ impl ReceiverEngine {
             peer.last_transit = Some(transit);
             peer.latest_send_ts = audio.send_ts_us;
             peer.latest_arrival = Instant::now();
+            peer.latest_audio_arrival = peer.latest_arrival;
             peer.suggested_ms = audio.buffer_ms;
             peer.id.clone()
         };
@@ -441,14 +478,16 @@ impl Peer {
             last_transit: None,
             latest_send_ts: 0,
             latest_arrival: Instant::now(),
-            suggested_ms: 20,
-            buffer_ms: 20,
+            latest_audio_arrival: Instant::now(),
+            suggested_ms: MIN_BUFFER_MS as u16,
+            buffer_ms: MIN_BUFFER_MS,
             probe_gen: 0,
             probe_bytes: [0; 5],
             probe_recv_first_us: [0; 5],
             probe_recv_last_us: [0; 5],
             last_feedback: None,
             starvations_mark: 0,
+            underruns_mark: 0,
             adapt: ReceiverAdapt::new(),
         }
     }
