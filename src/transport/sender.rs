@@ -218,10 +218,12 @@ impl SenderEngine {
         let Some(feedback) = decode_feedback(&opened.body) else {
             return false;
         };
-        let rtt = now_us
-            .saturating_sub(feedback.echo_send_ts_us)
-            .saturating_sub(u64::from(feedback.delay_us));
-        self.rtt_us = u32::try_from(rtt).unwrap_or(u32::MAX);
+        if feedback.echo_send_ts_us > 0 {
+            let rtt = now_us
+                .saturating_sub(feedback.echo_send_ts_us)
+                .saturating_sub(u64::from(feedback.delay_us));
+            self.rtt_us = u32::try_from(rtt).unwrap_or(u32::MAX);
+        }
         self.jitter_us = feedback.jitter_us;
         let recv_delta = feedback.received.saturating_sub(self.last_recv);
         let lost_delta = feedback.lost.saturating_sub(self.last_lost);

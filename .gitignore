@@ -14,3 +14,9 @@ node_modules/
 
 __pycache__/
 *.py[cod]
+
+# Legacy local planning (new plans live under ~/.vibe/planning)
+/.planning/
+
+# Task artifacts (inside the task worktree only)
+/.artifacts/

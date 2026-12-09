@@ -8,12 +8,13 @@ use crate::protocol::{
     decode_audio, decode_canonical, decode_hello, decode_probe, encode_feedback, FeedbackBody,
     KIND_AUDIO, KIND_HELLO, KIND_PROBE, MAX_STREAMS,
 };
-use crate::transport::adapt::ReceiverAdapt;
+use crate::transport::adapt::{ReceiverAdapt, MAX_BUFFER_MS, MIN_BUFFER_MS};
 use crate::transport::packet::{open_packet, seal_packet};
 
 pub const MAX_SESSION_HISTORY: usize = 4096;
 
 struct Peer {
+    id: String,
     keys: DirectionKeys,
     replay: ReplayWindow,
     send_counter: u64,
@@ -129,7 +130,7 @@ impl ReceiverEngine {
                 self.packets_rejected += 1;
                 return;
             }
-            let mut peer = Peer::new(keys, src, name);
+            let mut peer = Peer::new(id.clone(), keys, src, name);
             if !peer.replay.commit(opened.counter) {
                 mixer.remove_stream(&id);
                 self.packets_rejected += 1;
@@ -155,11 +156,29 @@ impl ReceiverEngine {
         match opened.kind {
             KIND_HELLO => {
                 if let Some(name) = decode_hello(&opened.body) {
-                    if let Some(peer) = self.peers.get_mut(&session) {
+                    let id = if let Some(peer) = self.peers.get_mut(&session) {
+                        let reactivating = !peer.active;
                         peer.name = name.clone();
                         peer.active = true;
+                        if reactivating {
+                            // Fresh Mixer jitter buffer starts at 0 starvations; reset playout
+                            // tracking while keeping `replay` and `send_counter` tombstones intact.
+                            peer.starvations_mark = 0;
+                            peer.last_transit = None;
+                            peer.jitter = 0.0;
+                            peer.adapt = ReceiverAdapt::new();
+                            peer.buffer_ms = MIN_BUFFER_MS;
+                            peer.seen_audio.clear();
+                            peer.loss_cursor = 0;
+                            peer.max_audio_seq = 0;
+                        }
+                        Some(peer.id.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(id) = id {
+                        let _ = mixer.ensure_stream(id, name);
                     }
-                    let _ = mixer.ensure_stream(hex::encode(session), name);
                 }
                 self.packets_received += 1;
             }
@@ -189,24 +208,20 @@ impl ReceiverEngine {
             if !due {
                 continue;
             }
-            let id = hex::encode(session);
             let Some(peer) = self.peers.get_mut(&session) else {
                 continue;
             };
-            let starvations = mixer
-                .stats()
-                .into_iter()
-                .find(|s| s.id == id)
-                .map(|s| s.starvations)
-                .unwrap_or(0);
+            let starvations = mixer.stream_starvations(&peer.id);
             let delta = starvations.saturating_sub(peer.starvations_mark);
             peer.starvations_mark = starvations;
             let local = peer
                 .adapt
                 .observe(peer.jitter as u32, delta.min(u32::MAX as u64) as u32);
-            peer.buffer_ms = local.max(u32::from(peer.suggested_ms)).clamp(15, 150);
+            peer.buffer_ms = local
+                .max(u32::from(peer.suggested_ms))
+                .clamp(MIN_BUFFER_MS, MAX_BUFFER_MS);
             let buffer_ms = peer.buffer_ms;
-            let _ = mixer.set_stream_target_ms(&id, buffer_ms);
+            let _ = mixer.set_stream_target_ms(&peer.id, buffer_ms);
             let delay_us =
                 u32::try_from(peer.latest_arrival.elapsed().as_micros()).unwrap_or(u32::MAX);
             let probe_recv_span_us = probe_recv_spans(peer);
@@ -247,9 +262,11 @@ impl ReceiverEngine {
 
     pub fn expire(&mut self, max_idle: Duration, now: Instant, mixer: &Mixer) {
         let removed = mixer.expire_idle(max_idle, now);
-        for (session, peer) in &mut self.peers {
-            let id = hex::encode(session);
-            if removed.iter().any(|gone| gone == &id) {
+        if removed.is_empty() {
+            return;
+        }
+        for peer in self.peers.values_mut() {
+            if removed.iter().any(|gone| gone == &peer.id) {
                 peer.active = false;
             }
         }
@@ -257,10 +274,10 @@ impl ReceiverEngine {
 
     pub fn reports(&self) -> Vec<PeerReport> {
         self.peers
-            .iter()
-            .filter(|(_, peer)| peer.active)
-            .map(|(session, peer)| PeerReport {
-                id: hex::encode(session),
+            .values()
+            .filter(|peer| peer.active)
+            .map(|peer| PeerReport {
+                id: peer.id.clone(),
                 name: peer.name.clone(),
                 received: peer.received,
                 lost: peer.lost,
@@ -279,10 +296,9 @@ impl ReceiverEngine {
             self.packets_rejected += 1;
             return;
         };
-        let id = hex::encode(session);
         let arrival = self.origin.elapsed().as_micros() as i64;
         let seq = audio.seq;
-        {
+        let id = {
             let Some(peer) = self.peers.get_mut(&session) else {
                 return;
             };
@@ -296,9 +312,10 @@ impl ReceiverEngine {
             peer.latest_send_ts = audio.send_ts_us;
             peer.latest_arrival = Instant::now();
             peer.suggested_ms = audio.buffer_ms;
-        }
+            peer.id.clone()
+        };
         self.packets_received += 1;
-        mixer.touch(&id);
+        // `push_packet` already updates `last_seen_us`; avoid redundant `touch`.
         let _ = mixer.push_packet(&id, seq, &pcm);
     }
 
@@ -307,7 +324,7 @@ impl ReceiverEngine {
             self.packets_rejected += 1;
             return;
         };
-        {
+        let id = {
             let Some(peer) = self.peers.get_mut(&session) else {
                 return;
             };
@@ -329,9 +346,10 @@ impl ReceiverEngine {
             }
             peer.latest_send_ts = probe.send_ts_us;
             peer.latest_arrival = Instant::now();
-        }
+            peer.id.clone()
+        };
         self.packets_received += 1;
-        mixer.touch(&hex::encode(session));
+        mixer.touch(&id);
     }
 }
 
@@ -356,7 +374,16 @@ fn probe_recv_spans(peer: &Peer) -> [u32; 5] {
 }
 
 fn observe_audio_seq(peer: &mut Peer, seq: u64) {
-    if seq == 0 || !peer.seen_audio.insert(seq) {
+    if seq == 0 {
+        return;
+    }
+    // Late packet behind the already-accounted loss horizon: count receipt without
+    // inserting into `seen_audio` (which would otherwise leak entries indefinitely).
+    if peer.loss_cursor > 0 && seq < peer.loss_cursor {
+        peer.received = peer.received.saturating_add(1);
+        return;
+    }
+    if !peer.seen_audio.insert(seq) {
         return;
     }
     peer.received = peer.received.saturating_add(1);
@@ -396,8 +423,9 @@ impl ReceiverEngine {
 }
 
 impl Peer {
-    fn new(keys: DirectionKeys, addr: SocketAddr, name: String) -> Self {
+    fn new(id: String, keys: DirectionKeys, addr: SocketAddr, name: String) -> Self {
         Self {
+            id,
             keys,
             replay: ReplayWindow::new(2048),
             send_counter: 0,

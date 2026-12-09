@@ -9,8 +9,8 @@ pub use capture::{
 };
 pub use format::AudioFormat;
 pub use playback::{
-    list_devices, list_output_devices, open_playback, playback_status, DeviceDirection, DeviceInfo,
-    PlaybackBackend, PlaybackHandle,
+    list_devices, list_output_devices, note_playback_reopen, note_playback_stall, open_playback,
+    playback_state, playback_status, DeviceDirection, DeviceInfo, PlaybackBackend, PlaybackHandle,
 };
 
 mod timing;

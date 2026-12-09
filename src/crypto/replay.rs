@@ -68,18 +68,39 @@ impl ReplayWindow {
             return;
         }
         let shift = shift as usize;
-        let width = self.window as usize;
-        let mut next = vec![0u64; self.bits.len()];
-        for old in shift..width {
-            let word = old / 64;
-            let mask = 1u64 << (old % 64);
-            if self.bits[word] & mask == 0 {
-                continue;
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        let len = self.bits.len();
+        if bit_shift == 0 {
+            for i in 0..len {
+                self.bits[i] = if i + word_shift < len {
+                    self.bits[i + word_shift]
+                } else {
+                    0
+                };
             }
-            let idx = old - shift;
-            next[idx / 64] |= 1u64 << (idx % 64);
+        } else {
+            let inv = 64 - bit_shift;
+            for i in 0..len {
+                let lo = if i + word_shift < len {
+                    self.bits[i + word_shift] >> bit_shift
+                } else {
+                    0
+                };
+                let hi = if i + word_shift + 1 < len {
+                    self.bits[i + word_shift + 1] << inv
+                } else {
+                    0
+                };
+                self.bits[i] = lo | hi;
+            }
         }
-        self.bits = next;
+        let rem = (self.window as usize) % 64;
+        if rem != 0 {
+            if let Some(last) = self.bits.last_mut() {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
         self.base = new_base;
     }
 }
