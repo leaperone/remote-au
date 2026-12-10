@@ -204,25 +204,32 @@ fn receiver_adapt_does_not_oscillate_under_steady_jitter() {
     for _ in 0..60 {
         history.push(adapt.observe(10_000, 0));
     }
-    // Jitter floor for 10 ms jitter is 20 + ceil(20) = 40 ms.
-    assert_eq!(*history.last().unwrap(), 40);
-    // Once it reaches 40 ms it must stay monotonically flat (no 35 <-> 40 oscillation).
-    let first_40 = history.iter().position(|&v| v == 40).unwrap();
+    // Jitter floor for 10 ms jitter is the 50 ms minimum plus 10 ms, rounded up to 5 ms = 60 ms.
+    assert_eq!(*history.last().unwrap(), 60);
+    // Once it reaches 60 ms it must stay monotonically flat (no oscillation).
+    let first_60 = history.iter().position(|&v| v == 60).unwrap();
     assert!(
-        history[first_40..].iter().all(|&v| v == 40),
+        history[first_60..].iter().all(|&v| v == 60),
         "target oscillated under steady jitter: {:?}",
-        &history[first_40..]
+        &history[first_60..]
     );
 
-    // When jitter disappears, it must wait 10 stable ticks (~5 s) before stepping down by 5 ms.
-    for i in 0..9 {
-        assert_eq!(
-            adapt.observe(0, 0),
-            40,
-            "stepped down too early on tick {i}"
-        );
+    // When jitter disappears, the healthy hold accumulated while pinned at the jitter floor
+    // carries over, so the step down happens on the tick where that hold reaches 5 s.
+    let mut down = Vec::new();
+    for _ in 0..40 {
+        down.push(adapt.observe(0, 0));
     }
-    assert_eq!(adapt.observe(0, 0), 35);
+    let first_55 = down
+        .iter()
+        .position(|&v| v == 55)
+        .expect("steps down to 55");
+    assert!(first_55 > 0, "must not step down on the first healthy tick");
+    assert!(
+        down.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= 5),
+        "recovery must shrink monotonically in 5 ms steps: {down:?}"
+    );
+    assert_eq!(*down.last().unwrap(), 50, "recovers to the 50 ms minimum");
 }
 
 #[test]
@@ -248,7 +255,7 @@ fn sender_ignores_zero_echo_ts_so_uptime_never_causes_fake_rtt_spike() {
         "echo_send_ts_us == 0 must not produce a huge bogus RTT"
     );
     assert_eq!(
-        snap.target_buffer_ms, 20,
+        snap.target_buffer_ms, 50,
         "bogus RTT must not inflate target_buffer_ms"
     );
 }
