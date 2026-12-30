@@ -1,4 +1,6 @@
-use remote_au::audio::{open_capture, open_playback, AudioFormat, CaptureSource, PlaybackBackend};
+use remote_au::audio::{
+    open_capture, open_playback, AudioFormat, CaptureOptions, CaptureSource, PlaybackBackend,
+};
 use remote_au::protocol::AudioFormat as ProtoFormat;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,9 +13,17 @@ fn test_format() -> AudioFormat {
     }
 }
 
+fn options(source: CaptureSource) -> CaptureOptions {
+    CaptureOptions {
+        source,
+        device_index: None,
+        follow_mute: true,
+    }
+}
+
 #[test]
 fn synth_advances_phase_and_fills_buffer() {
-    let mut cap = open_capture(test_format(), CaptureSource::Synthetic, None).unwrap();
+    let mut cap = open_capture(test_format(), options(CaptureSource::Synthetic)).unwrap();
     let mut a = [0u8; 960];
     let mut b = [0u8; 960];
     cap.try_read(&mut a);
@@ -23,7 +33,7 @@ fn synth_advances_phase_and_fills_buffer() {
 
 #[test]
 fn null_capture_zeros() {
-    let mut cap = open_capture(test_format(), CaptureSource::Null, None).unwrap();
+    let mut cap = open_capture(test_format(), options(CaptureSource::Null)).unwrap();
     let mut buf = [1u8; 64];
     cap.try_read(&mut buf);
     assert!(buf.iter().all(|&b| b == 0));
@@ -47,7 +57,7 @@ fn null_playback_pulls() {
 
 #[test]
 fn synth_is_440hz_with_identical_stereo_channels() {
-    let mut cap = open_capture(test_format(), CaptureSource::Synthetic, None).unwrap();
+    let mut cap = open_capture(test_format(), options(CaptureSource::Synthetic)).unwrap();
     let mut pcm = vec![0; 48000 * 4];
     cap.try_read(&mut pcm);
     let samples: Vec<i16> = pcm

@@ -1,5 +1,5 @@
 use crate::{
-    audio::{list_devices, CaptureSource, PlaybackBackend},
+    audio::{list_devices, CaptureOptions, CaptureSource, PlaybackBackend},
     config::{audio_format_from_globals, private_write, ConfigPaths},
     control::control_request,
     crypto::{generate_invitation_token, PairingConfig, PairingStore},
@@ -70,6 +70,11 @@ pub enum Commands {
         capture: Option<usize>,
         #[arg(long)]
         reset: bool,
+    },
+    /// Choose whether muting Windows also silences the receiver. Restart sender to apply.
+    FollowMute {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
     },
     /// Set receiver gain (0..2). Master gain is saved across restarts.
     Volume {
@@ -298,6 +303,12 @@ pub async fn run(cli: Cli) -> Result<(), String> {
                 p.output_device, p.capture_device
             );
         }
+        Commands::FollowMute { state } => {
+            let mut prefs = paths.preferences().map_err(|e| e.to_string())?;
+            prefs.follow_mute = Some(state == "on");
+            paths.save_preferences(&prefs).map_err(|e| e.to_string())?;
+            println!("Follow Windows mute: {state}. Restart sender to apply.");
+        }
         Commands::Volume {
             master,
             stream,
@@ -388,9 +399,12 @@ pub async fn run(cli: Cli) -> Result<(), String> {
                 format,
                 to: chosen_to,
                 peer,
-                source,
+                capture: CaptureOptions {
+                    source,
+                    device_index: device.or(prefs.capture_device),
+                    follow_mute: prefs.follow_mute.unwrap_or(true),
+                },
                 name: name.unwrap_or_else(default_hostname),
-                device_index: device.or(prefs.capture_device),
             })
             .await?;
         }

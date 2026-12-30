@@ -1,4 +1,4 @@
-use remote_au::audio::{CaptureSource, PlaybackBackend};
+use remote_au::audio::{CaptureOptions, CaptureSource, PlaybackBackend};
 use remote_au::config::ConfigPaths;
 use remote_au::crypto::{generate_invitation_token, parse_invitation, random_id};
 use remote_au::daemon::{run_sender, run_server, SenderOptions, ServerOptions};
@@ -363,9 +363,12 @@ async fn udp_roundtrip_feedback_and_daemon_rejection() {
         format: AudioFormat::canonical(),
         to: None,
         peer: None,
-        source: CaptureSource::Null,
+        capture: CaptureOptions {
+            source: CaptureSource::Null,
+            device_index: None,
+            follow_mute: true,
+        },
         name: "tx".into(),
-        device_index: None,
     })
     .await
     .unwrap_err();

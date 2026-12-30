@@ -9,6 +9,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Windows loopback now follows the output's mute, including hardware mute on HDMI outputs.
+  Run `follow-mute off` to keep streaming while muted.
 - Mixer realtime path: lock-free steady-state pull, preallocated jitter slots, and
   callback heartbeat even when a lock miss would previously drop a full CoreAudio
   period (~10.7 ms silence).

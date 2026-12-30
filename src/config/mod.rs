@@ -54,6 +54,8 @@ pub struct Preferences {
     pub output_device: Option<usize>,
     pub capture_device: Option<usize>,
     pub master_gain: Option<f32>,
+    /// Send silence while the captured Windows output is muted. None means on.
+    pub follow_mute: Option<bool>,
 }
 
 pub fn private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
