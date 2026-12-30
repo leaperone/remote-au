@@ -68,10 +68,12 @@ fn preferences_survive_reload_and_private_writes_replace_existing_data() {
     assert_eq!(p.server, None);
     p.server = Some("192.168.2.20:47000".into());
     p.master_gain = Some(0.5);
+    p.follow_mute = Some(false);
     paths.save_preferences(&p).unwrap();
     let loaded = paths.preferences().unwrap();
     assert_eq!(loaded.server.as_deref(), Some("192.168.2.20:47000"));
     assert_eq!(loaded.master_gain, Some(0.5));
+    assert_eq!(loaded.follow_mute, Some(false));
     let file = paths.root.join("private.json");
     private_write(&file, b"old").unwrap();
     private_write(&file, b"new").unwrap();

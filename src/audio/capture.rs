@@ -10,6 +10,8 @@ use std::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 
+#[cfg(windows)]
+use super::mute::{EndpointMute, MuteGate};
 use super::pcm::{append_f32_interleaved, append_i16_interleaved, TARGET_RATE};
 use super::ring::ByteRing;
 use super::AudioFormat;
@@ -24,6 +26,14 @@ pub enum CaptureSource {
     Loopback,
     Synthetic,
     Null,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureOptions {
+    pub source: CaptureSource,
+    pub device_index: Option<usize>,
+    /// Send silence while the captured Windows endpoint is muted. Other sources ignore it.
+    pub follow_mute: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,9 +76,15 @@ pub struct CaptureHandle {
     partial_ticks: u8,
     format: AudioFormat,
     source: CaptureSource,
+    muted: Arc<AtomicBool>,
 }
 
 impl CaptureHandle {
+    /// True while loopback audio is silenced because the Windows endpoint is muted.
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     pub fn capture_error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -151,11 +167,12 @@ pub fn list_capture_devices() -> Vec<CaptureDeviceInfo> {
     out
 }
 
-pub fn open_capture(
-    format: AudioFormat,
-    source: CaptureSource,
-    device_index: Option<usize>,
-) -> Result<CaptureHandle, String> {
+pub fn open_capture(format: AudioFormat, options: CaptureOptions) -> Result<CaptureHandle, String> {
+    let CaptureOptions {
+        source,
+        device_index,
+        follow_mute,
+    } = options;
     if format.sample_rate != 48_000 || format.channels != 2 {
         return Err("audio backend requires 48000 Hz stereo".into());
     }
@@ -171,13 +188,16 @@ pub fn open_capture(
             partial_ticks: 0,
             format,
             source,
+            muted: Arc::default(),
         });
     }
 
     #[cfg(windows)]
     if source == CaptureSource::Loopback {
-        return open_windows_loopback(format, device_index);
+        return open_windows_loopback(format, device_index, follow_mute);
     }
+    #[cfg(not(windows))]
+    let _ = follow_mute;
 
     #[cfg(not(windows))]
     if source == CaptureSource::Loopback {
@@ -237,6 +257,7 @@ fn open_cpal_microphone(
         partial_ticks: 0,
         format,
         source: CaptureSource::Microphone,
+        muted: Arc::default(),
     })
 }
 
@@ -338,6 +359,7 @@ enum LoopbackOutcome {
 fn open_windows_loopback(
     format: AudioFormat,
     device_index: Option<usize>,
+    follow_mute: bool,
 ) -> Result<CaptureHandle, String> {
     use wasapi::{initialize_mta, SampleType, WaveFormat};
 
@@ -351,6 +373,8 @@ fn open_windows_loopback(
     let idx = device_index;
     let ring_handle = Arc::clone(&ring);
     let error_handle = Arc::clone(&error);
+    let muted = Arc::new(AtomicBool::new(false));
+    let mute_state = follow_mute.then(|| Arc::clone(&muted));
 
     let handle = thread::Builder::new()
         .name("wasapi-loopback".into())
@@ -372,7 +396,15 @@ fn open_windows_loopback(
 
             let mut last_warning = std::time::Instant::now() - Duration::from_secs(31);
             while !stop.load(Ordering::SeqCst) {
-                match run_loopback_once(&desired, idx, &stop, &ring, in_ch, rate) {
+                match run_loopback_once(
+                    &desired,
+                    idx,
+                    &stop,
+                    &ring,
+                    in_ch,
+                    rate,
+                    mute_state.as_deref(),
+                ) {
                     Ok(LoopbackOutcome::Stopped) => break,
                     Ok(LoopbackOutcome::DeviceChanged) => {
                         tracing::info!("default render endpoint changed; switching loopback");
@@ -415,6 +447,7 @@ fn open_windows_loopback(
         partial_ticks: 0,
         format,
         source: CaptureSource::Loopback,
+        muted,
     })
 }
 
@@ -426,6 +459,7 @@ fn run_loopback_once(
     ring: &Arc<Mutex<ByteRing>>,
     in_channels: usize,
     in_rate: u32,
+    mute_state: Option<&AtomicBool>,
 ) -> Result<LoopbackOutcome, String> {
     use wasapi::{DeviceCollection, Direction, StreamMode};
 
@@ -467,6 +501,26 @@ fn run_loopback_once(
     let mut chunk_buf = Vec::with_capacity(4096);
     let endpoint_id = device.get_id().map_err(|e| e.to_string())?;
     let mut last_endpoint_check = std::time::Instant::now();
+    let endpoint_mute = mute_state.and_then(|_| {
+        EndpointMute::open(&endpoint_id)
+            .map_err(|e| {
+                tracing::warn!("cannot read endpoint mute: {e}; mute will not be followed")
+            })
+            .ok()
+    });
+    let read_mute = || {
+        endpoint_mute
+            .as_ref()
+            .is_some_and(|m| m.is_muted().unwrap_or(false))
+    };
+    let mut muted = read_mute();
+    let mut gate = MuteGate::new(muted);
+    if let Some(state) = mute_state {
+        state.store(muted, Ordering::Relaxed);
+    }
+    if muted {
+        tracing::info!("Windows output is muted; sending silence");
+    }
     while !stop.load(Ordering::SeqCst) {
         capture_client
             .read_from_device_to_deque(&mut raw_deque)
@@ -474,6 +528,14 @@ fn run_loopback_once(
         if raw_deque.len() > max_raw_bytes {
             let excess = ((raw_deque.len() - max_raw_bytes) / bytes_per_frame) * bytes_per_frame;
             raw_deque.drain(..excess);
+        }
+        let now_muted = read_mute();
+        if now_muted != muted {
+            muted = now_muted;
+            if let Some(state) = mute_state {
+                state.store(muted, Ordering::Relaxed);
+            }
+            tracing::info!(muted, "Windows output mute changed");
         }
         let frames = raw_deque.len() / bytes_per_frame;
         if frames > 0 {
@@ -486,6 +548,7 @@ fn run_loopback_once(
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
             );
+            gate.apply(&mut samples_buf, in_channels, muted);
             chunk_buf.clear();
             append_f32_interleaved(&mut chunk_buf, &samples_buf, in_channels, in_rate);
             // WASAPI loopback worker is a normal OS thread; brief blocking lock avoids

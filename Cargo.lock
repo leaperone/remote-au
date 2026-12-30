@@ -1017,6 +1017,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wasapi",
+ "windows 0.61.3",
 ]
 
 [[package]]

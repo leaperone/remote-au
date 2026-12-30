@@ -1,11 +1,14 @@
 mod capture;
 mod format;
+#[cfg(any(windows, test))]
+mod mute;
 mod pcm;
 mod playback;
 mod ring;
 
 pub use capture::{
-    list_capture_devices, open_capture, CaptureDeviceInfo, CaptureHandle, CaptureSource,
+    list_capture_devices, open_capture, CaptureDeviceInfo, CaptureHandle, CaptureOptions,
+    CaptureSource,
 };
 pub use format::AudioFormat;
 pub use playback::{

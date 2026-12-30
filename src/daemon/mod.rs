@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
-use crate::audio::{open_capture, open_playback, CaptureHandle, CaptureSource, PlaybackBackend};
+use crate::audio::{open_capture, open_playback, CaptureHandle, CaptureOptions, PlaybackBackend};
 use crate::config::ConfigPaths;
 use crate::control::{self, ControlRequest, ControlResponse};
 use crate::crypto::{parse_invitation, random_id, PairingStore};
@@ -37,9 +38,8 @@ pub struct SenderOptions {
     pub format: AudioFormat,
     pub to: Option<String>,
     pub peer: Option<String>,
-    pub source: CaptureSource,
+    pub capture: CaptureOptions,
     pub name: String,
-    pub device_index: Option<usize>,
 }
 
 struct ChosenPeer {
@@ -169,21 +169,23 @@ pub async fn run_sender(opts: SenderOptions) -> Result<(), String> {
     let direct = direct_sockets(&ips, port_filter);
     let mut engine = SenderEngine::new(token, opts.name.clone());
     let snap = Arc::new(Mutex::new(engine.snapshot()));
-    let (device_tx, mut device_rx) = watch::channel(opts.device_index);
+    let (device_tx, mut device_rx) = watch::channel(opts.capture.device_index);
+    let source_muted = Arc::new(AtomicBool::new(false));
+    let control_muted = Arc::clone(&source_muted);
     let paths = opts.paths.clone();
     let control_invitation = invitation.clone();
     let control_snap = Arc::clone(&snap);
     let control_device = device_tx;
     tokio::spawn(async move {
         let handler = Arc::new(move |req: ControlRequest| {
-            sender_control(&control_snap, &control_device, req)
+            sender_control(&control_snap, &control_device, &control_muted, req)
         });
         if let Err(err) = control::run_control_server(&paths, control_invitation, handler).await {
             tracing::warn!("sender control stopped: {err}");
         }
     });
 
-    let mut capture = open_capture_retry(opts.format, opts.source, opts.device_index).await;
+    let mut capture = open_capture_retry(opts.format, opts.capture).await;
     let audio = udp_socket(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), false)?;
     let (verify_tx, mut verify_rx) = mpsc::channel::<Vec<(Announce, SocketAddr)>>(1);
     let mut buf = [0u8; 2048];
@@ -321,6 +323,7 @@ pub async fn run_sender(opts: SenderOptions) -> Result<(), String> {
                 _ = tokio::time::sleep(audio_wait) => {
                     let mut pcm = [0u8; MAX_PCM_CHUNK];
                     let _ = capture.try_read(&mut pcm);
+                    source_muted.store(capture.is_muted(), Ordering::Relaxed);
                     if let Some(packet) = engine.audio(&pcm, mono_us()) {
                         let _ = audio.send_to(&packet, session_addr).await;
                     }
@@ -406,10 +409,10 @@ pub async fn run_sender(opts: SenderOptions) -> Result<(), String> {
                     if changed.is_err() {
                         continue;
                     }
-                    let device = *device_rx.borrow();
+                    let device_index = *device_rx.borrow();
                     let mut old = capture;
                     let _ = tokio::task::spawn_blocking(move || old.stop()).await;
-                    capture = open_capture_retry(opts.format, opts.source, device).await;
+                    capture = open_capture_retry(opts.format, CaptureOptions { device_index, ..opts.capture }).await;
                 }
             }
         }
@@ -543,13 +546,15 @@ fn receiver_control(
 fn sender_control(
     snap: &Mutex<SenderSnapshot>,
     device_tx: &watch::Sender<Option<usize>>,
+    source_muted: &AtomicBool,
     req: ControlRequest,
 ) -> ControlResponse {
     match req.command.as_str() {
-        "status" => ControlResponse {
-            ok: true,
-            body: guard(snap).to_json(),
-        },
+        "status" => {
+            let mut body = guard(snap).to_json();
+            body["source_muted"] = json!(source_muted.load(Ordering::Relaxed));
+            ControlResponse { ok: true, body }
+        }
         "volume" => ControlResponse {
             ok: false,
             body: json!({"error": "volume applies to the receiver"}),
@@ -693,13 +698,9 @@ async fn supervise_playback(
     }
 }
 
-async fn open_capture_retry(
-    format: AudioFormat,
-    source: CaptureSource,
-    device: Option<usize>,
-) -> CaptureHandle {
+async fn open_capture_retry(format: AudioFormat, options: CaptureOptions) -> CaptureHandle {
     loop {
-        match open_capture(format, source, device) {
+        match open_capture(format, options) {
             Ok(handle) => return handle,
             Err(err) => {
                 tracing::warn!("capture open failed: {err}");
