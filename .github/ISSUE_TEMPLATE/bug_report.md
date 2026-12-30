@@ -10,7 +10,7 @@ assignees: ""
 
 What happened, and what did you expect?
 
-## Steps to Reproduce
+## Steps to reproduce
 
 1.
 2.
@@ -18,23 +18,14 @@ What happened, and what did you expect?
 
 ## Environment
 
-- OS:
-- remote-au version (`remote-au version`):
-- Install method:
-- Audio device(s) from `remote-au devices`:
+- `remote-au --version` on both machines:
+- Sender OS and output device:
+- Receiver OS and output device:
+- Network (wired, Wi-Fi, same subnet?):
 
-## Logs
+## Diagnostics
 
-Run with diagnostics enabled when useful:
+Output of `remote-au status` on the sender and the receiver, and logs from
+`remote-au --log-level debug <command>`.
 
-```sh
-remote-au --log-level debug --log-format text <command>
-```
-
-For `devices --json`, include stderr separately from stdout.
-
-## Network Notes
-
-- Same LAN/VLAN:
-- Firewall rules for TCP/UDP audio port:
-- Firewall rules for UDP discovery ports:
+Do not attach `pairing.json` or invitation files: they contain your group key.
