@@ -1,43 +1,45 @@
 # Contributing
 
-Thanks for working on remote-au. This project is a cgo-based Go CLI, so please
-verify changes on the platform you touch when possible.
+Thanks for working on remote-au. The active code is the Rust daemon in `src/`. The Go code in
+`cmd/` and `internal/` is a legacy version that speaks a different protocol; it only takes
+critical fixes.
 
-## Build from Source
+## Build and check
 
-Requirements:
-
-- Go 1.24+
-- `CGO_ENABLED=1`
-- A native C toolchain for the audio backend:
-  - macOS: Xcode Command Line Tools (`xcode-select --install`)
-  - Linux: GCC or Clang plus ALSA/PulseAudio/PipeWire development headers
-  - Windows: MinGW-w64 (`gcc`); MSVC is not supported by Go cgo here
+You need stable Rust 1.85 or newer. On Windows, use the MSVC toolchain with the Visual Studio
+C++ build tools. Run these before opening a pull request:
 
 ```sh
-CGO_ENABLED=1 go build ./...
-CGO_ENABLED=1 go test -race ./...
+cargo fmt --check
+cargo test --locked
+python3 -m unittest discover -s tools -p "test_*.py"
 ```
 
-## Pull Requests
+On Windows, run cargo from PowerShell. In Git Bash, Git's own `link.exe` can hide the MSVC
+linker.
 
-- Keep changes focused and describe user-visible behavior.
-- Add or update tests for protocol, discovery, transport, CLI parsing, and JSON
-  output changes.
-- Keep stdout machine-readable for data-producing commands; diagnostics belong on
-  stderr.
-- Do not add third-party dependencies without a clear need.
+## Layout
 
-## Commits
+| Path | Contents |
+|---|---|
+| `src/audio` | Capture (WASAPI, cpal), playback, resampling |
+| `src/mixer` | Jitter buffer and realtime mixing |
+| `src/protocol`, `src/crypto` | Wire format, codecs, key derivation, replay protection |
+| `src/transport`, `src/daemon` | Link adaptation, sender and receiver loops |
+| `src/discovery`, `src/control` | LAN discovery and the localhost control interface |
+| `scripts/` | Per-user installers and release packaging |
 
-Use short, imperative commit subjects, for example:
+## Pull requests
 
-```text
-Add JSON device listing
-Move diagnostics to stderr
-```
+- Keep changes focused and describe the user-visible behavior.
+- Add tests for protocol, discovery, transport, mixer and CLI changes.
+- Audio callbacks must not block, allocate or log.
+- Keep stdout machine-readable; diagnostics go to stderr.
+- CI has no audio hardware. State which real devices you tested, and what you did not test.
+- Update `CHANGELOG.md` under **Unreleased**.
+- Do not add dependencies without a clear need.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under
-AGPL-3.0-or-later, the same license as the project.
+By contributing, you agree that your contributions are licensed under AGPL-3.0-or-later, the
+same license as the project.
